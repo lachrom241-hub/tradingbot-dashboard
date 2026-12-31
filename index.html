@@ -392,23 +392,39 @@ const fmtSigned = (v, d = 2) => (v === null || v === undefined ? "—" : (v >= 0
 const fmtPct = (v) => (v === null || v === undefined ? "—" : (v >= 0 ? "+" : "") + Number(v).toFixed(2) + "%");
 const tone = (v) => (v === null || v === undefined ? "flat" : v > 0 ? "up" : v < 0 ? "down" : "flat");
 
+/* Alpaca returns bar timestamps as ISO-8601 strings; the charts and the ET helpers
+   need epoch seconds, so every bar is normalised on the way in. */
+const toEpochSec = (t) => {
+  if (typeof t === "number") return t > 1e11 ? Math.floor(t / 1000) : t;
+  const ms = Date.parse(t);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+};
+const normalizeBars = (rows) => (rows || [])
+  .map((bar) => ({ ...bar, t: toEpochSec(bar.t) }))
+  .filter((bar) => bar.t !== null);
+
 /* ---------------- eastern-time helpers ---------------- */
 const etDayFmt = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit" });
 const etTimeFmt = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour12: false, hour: "2-digit", minute: "2-digit" });
-const etDay = (date) => etDayFmt.format(date);
+const validDate = (d) => (d instanceof Date && !Number.isNaN(d.getTime()) ? d : null);
+const etDay = (date) => { const d = validDate(date); return d ? etDayFmt.format(d) : ""; };
 const etMinutes = (date) => {
-  const p = etTimeFmt.formatToParts(date);
+  const d = validDate(date);
+  if (!d) return NaN;
+  const p = etTimeFmt.formatToParts(d);
   const h = Number(p.find((x) => x.type === "hour").value) % 24;
   const m = Number(p.find((x) => x.type === "minute").value);
   return h * 60 + m;
 };
 const etHm = (date) => {
   const m = etMinutes(date);
+  if (Number.isNaN(m)) return "";
   return String(Math.floor(m / 60)).padStart(2, "0") + ":" + String(m % 60).padStart(2, "0");
 };
 const inRth = (sec) => { const m = etMinutes(new Date(sec * 1000)); return m >= 570 && m < 960; };
 const etLabel = (sec) => {
-  const d = new Date(sec * 1000);
+  const d = validDate(new Date(sec * 1000));
+  if (!d) return "";
   return d.toLocaleString(undefined, { timeZone: "America/New_York", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) + " ET";
 };
 
@@ -443,7 +459,7 @@ async function fetchBars(symbol, timeframe, needed, feed) {
   const data = await apiGet(DATA, `/v2/stocks/${encodeURIComponent(symbol)}/bars`, {
     timeframe, start, limit: Math.min(needed, 10000), sort: "desc", adjustment: "raw", feed,
   });
-  return (data.bars || []).slice().reverse();
+  return normalizeBars(data.bars).reverse();
 }
 
 async function fetchBarsWithFallback(symbol, timeframe, needed, feed) {
@@ -459,7 +475,7 @@ async function prevDailyClose(symbol, feed) {
   const daily = await fetchBarsWithFallback(symbol, "1Day", 3, feed);
   if (!daily.length) return { prevClose: null };
   const last = daily[daily.length - 1];
-  const isToday = etDay(new Date(last.t)) === etDay(new Date());
+  const isToday = etDay(new Date(last.t * 1000)) === etDay(new Date());
   if (isToday && daily.length >= 2) return { prevClose: daily[daily.length - 2].c };
   return { prevClose: last.c };
 }
@@ -483,7 +499,7 @@ async function multiDailyBars(symbols, feed, perSymbol) {
     const params = { symbols: symbols.join(","), timeframe: "1Day", start, limit: 1000, sort: "desc", adjustment: "raw", feed };
     if (token) params.page_token = token;
     const data = await apiGet(DATA, "/v2/stocks/bars", params);
-    Object.entries(data.bars || {}).forEach(([sym, rows]) => { (out[sym] = out[sym] || []).push(...rows); });
+    Object.entries(data.bars || {}).forEach(([sym, rows]) => { (out[sym] = out[sym] || []).push(...normalizeBars(rows)); });
     token = data.next_page_token;
     if (!token || symbols.every((s) => (out[s] || []).length >= perSymbol)) break;
   }
@@ -520,7 +536,9 @@ const chartOptions = {
 };
 
 const tickMarkFormatter = (time, type) => {
+  if (!Number.isFinite(time)) return "";
   const d = new Date(time * 1000);
+  if (Number.isNaN(d.getTime())) return "";
   const intraday = state.timeframe !== "1Day";
   if (type === 3 || type === 4) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   if (type === 0) return String(d.getFullYear());
@@ -643,7 +661,12 @@ async function loadBars(opts = {}) {
   try {
     const feed = state.feed;
     let raw = await fetchBarsWithFallback(state.symbol, state.timeframe, limit + VOL_MA_WINDOW + (state.rth ? limit : 0), feed);
-    if (state.rth && state.timeframe !== "1Day") raw = raw.filter((b) => inRth(b.t));
+    let notice = "";
+    if (state.rth && state.timeframe !== "1Day") {
+      const rthOnly = raw.filter((b) => inRth(b.t));
+      if (rthOnly.length) raw = rthOnly;
+      else notice = "No regular-hours bars in the requested range — showing all sessions.";
+    }
     if (!raw.length) throw new Error(`no bars returned for ${state.symbol}`);
 
     const maValues = sma(raw.map((b) => b.v), VOL_MA_WINDOW);
@@ -670,7 +693,7 @@ async function loadBars(opts = {}) {
 
     renderSummary({ symbol: state.symbol, timeframe: state.timeframe, bars, volumeMa, prevClose, feed });
     renderLegend(bars[bars.length - 1]);
-    setBanner("");
+    setBanner(notice);
     el("last-update").textContent = `updated ${new Date().toLocaleTimeString()} · ${bars.length} bars · ${feed.toUpperCase()} · keys in this browser`;
   } catch (err) {
     if (err instanceof AuthError) { openSetup(err.message); return; }
