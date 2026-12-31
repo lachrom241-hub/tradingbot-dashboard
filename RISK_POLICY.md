@@ -99,6 +99,28 @@ Consequences worth knowing:
 - Deleting an order from Alpaca's history would delete its journal entry. There is no second
   copy; export before cleaning up.
 
+## Entry mechanics: brackets and standing exits
+
+Every buy that names a stop is sent as a **bracket** (stop + take profit) or, without a target,
+an **OTO** (stop only), all legs `GTC`. This is what makes the stop real rather than a note:
+
+- The stop is a resting sell order at the broker, so it fires on a gap without the dashboard
+  being open.
+- When the take profit fills, the stop is cancelled automatically (OCO), and vice versa.
+- Brackets need an integer share count and a market or limit entry. Dollar-sized buys and
+  fractional shares cannot carry one — the guard warns and the stop stays a plan, not an order.
+- Bracket legs are not extended-hours orders, so an extended-hours entry falls back to a plain
+  order and the guard warns.
+
+Cancelling before selling is mandatory, not cosmetic. A resting exit leg is a sell order: if
+the position is closed while the leg stands, the leg fires against zero shares and the account
+goes short — which this policy bans outright. So every sell first cancels **all** live orders on
+that symbol (legs, parked entries, both sides), then re-reads the open list, and aborts the sell
+if anything survives the cancellation.
+
+Standing exits are not counted in the risk panel's gross exposure. A symbol with a resting stop
+still shows its full market value as invested.
+
 ## Backtest results, 2022-01-03 → 2026-12-31, 5bps costs
 
 Run with `python3 backtest/momentum.py --diag` (IEX feed, split at 2025-01-01).
