@@ -205,6 +205,34 @@ body {
 .pc-detail { color: var(--muted); word-break: break-word; }
 .plan-blocked { margin-top: 8px; font-family: var(--mono); font-size: 11px; color: #ffb4b0; }
 
+/* journal */
+.journal-rows { max-height: 168px; overflow-y: auto; }
+.jn-row {
+  display: grid; grid-template-columns: 44px 40px 1fr 56px 42px; gap: 5px; align-items: baseline;
+  padding: 3px 0; border-top: 1px solid rgba(255,255,255,.045);
+  font-family: var(--mono); font-size: 10px;
+}
+.jn-row:first-child { border-top: 0; }
+.jn-head { color: var(--muted); text-transform: uppercase; letter-spacing: .04em; font-size: 9px; }
+.jn-date, .jn-setup { color: var(--muted); }
+.jn-sym { color: #e6edf7; font-weight: 600; }
+.jn-px { color: #c8d3e2; text-align: right; }
+.jn-r { text-align: right; font-weight: 600; color: var(--muted); }
+.jn-r.up { color: var(--up); }
+.jn-r.down { color: var(--down); }
+.plan-journal { display: grid; grid-template-columns: 1fr 60px 60px; gap: 6px; margin-top: 9px; }
+.plan-journal label {
+  display: flex; flex-direction: column; gap: 3px; font-family: var(--mono); font-size: 9px;
+  color: var(--muted); text-transform: uppercase; letter-spacing: .05em;
+}
+.plan-journal select, .plan-journal input {
+  background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.13); color: #e6edf7;
+  border-radius: 6px; padding: 4px 5px; font-family: var(--mono); font-size: 11px; width: 100%;
+}
+.plan-journal select:focus, .plan-journal input:focus { outline: none; border-color: rgba(90,150,255,.65); }
+.pj-hint { margin: 6px 0 0; font-family: var(--mono); font-size: 10px; line-height: 1.5; color: var(--muted); }
+.pj-hint b { color: #b9c6d8; }
+
 .banner {
   padding: 10px 20px; background: rgba(239,83,80,.12); border-bottom: 1px solid rgba(239,83,80,.35);
   color: #ffc9c5; font-size: 12.5px; font-family: var(--mono);
@@ -400,6 +428,16 @@ body {
 
     <section class="card">
       <div class="card-head">
+        <h2>Journal</h2>
+        <span class="card-tag" id="journal-tag">—</span>
+      </div>
+      <p class="risk-note" id="journal-stats">—</p>
+      <div class="journal-rows" id="journal-rows"><div class="pos-empty">loading…</div></div>
+      <p class="risk-note" id="journal-note">setup and stop are written into the order's client_order_id, so the record lives on Alpaca rather than this browser.</p>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
         <h2>Watchlist</h2>
         <span class="card-tag">daily bars</span>
       </div>
@@ -435,10 +473,19 @@ const COLORS = { up: "#26a69a", down: "#ef5350", ma: "#f0a53f", grid: "rgba(255,
    portfolio variance, so a 48%-vol name gets a smaller dollar slot than a 20%-vol one.
    Screens run on the browser only — Alpaca's data has no balance-sheet fields, so the
    Sharia side is a manual allowlist (HALAL_FUNDS plus whatever the user vets). */
-const RISK_LIMITS = { maxNameWeight: 0.10, maxRiskShare: 0.25, maxGross: 0.80, dailyLossLimit: 0.02 };
+const RISK_LIMITS = { maxNameWeight: 0.10, maxRiskShare: 0.25, maxGross: 0.80, dailyLossLimit: 0.02, riskPerTrade: 0.005 };
 const RISK_LOOKBACK_DAYS = 400;
 const MIN_RETURNS = 30;
 const HALAL_FUNDS = new Set(["HLAL", "SPUS"]);
+
+/* Setups from RISK_POLICY.md. An entry is only journalled if it names one of
+   these, which is how the policy stays enforceable instead of aspirational. */
+const JOURNAL_SETUPS = [
+  ["breadth", "breadth build"],
+  ["trend", "trend follow"],
+  ["trim", "rebalance trim"],
+  ["manual", "discretionary"],
+];
 
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } },
@@ -461,6 +508,7 @@ const state = {
   loadedKey: "",
   timers: {},
   risk: null,
+  journal: null,
   dayPl: 0,
   lastEquity: 0,
 };
@@ -898,7 +946,7 @@ function restartTimers() {
   state.timers.bars = setInterval(() => loadBars(), 5000);
   state.timers.watch = setInterval(loadWatchlist, 15000);
   state.timers.account = setInterval(loadAccount, 20000);
-  state.timers.risk = setInterval(refreshRisk, 300000);
+  state.timers.risk = setInterval(() => { refreshRisk().then(loadJournal); }, 300000);
   state.timers.clock = setInterval(loadClock, 30000);
 }
 
@@ -1206,6 +1254,166 @@ function shariaVetted() {
 function saveSharia(set) { store.set("alpaca.sharia", JSON.stringify([...set])); }
 const isShariaVetted = (sym) => HALAL_FUNDS.has(sym) || shariaVetted().has(sym);
 
+/* ---------------- journal ---------------- */
+/* Entries are tagged in Alpaca's client_order_id (max 48 chars, [A-Za-z0-9_-]):
+     j-<setup>-s<stop>-t<target>-<rand>
+   Alpaca has no notes field, and localStorage would die with the browser, so the
+   order itself carries the plan. R is then derived from fills instead of memory. */
+const JOURNAL_RE = /^j-([a-z]+)-s(\d+(?:\.\d+)?)-t(\d+(?:\.\d+)?)/;
+
+function journalId(plan) {
+  const stop = Number(plan.protect).toFixed(2);
+  const target = Number(plan.target || 0).toFixed(2);
+  const rand = Math.random().toString(36).slice(2, 6);
+  return `j-${plan.setup}-s${stop}-t${target}-${rand}`.slice(0, 48);
+}
+
+function readJournalId(id) {
+  const m = String(id || "").match(JOURNAL_RE);
+  if (!m) return null;
+  return { setup: m[1], stop: Number(m[2]), target: Number(m[3]) || null };
+}
+
+const roundR = (x) => (Math.abs(x) < 0.005 ? 0 : x);
+const fmtR = (x) => `${roundR(x) >= 0 ? "+" : ""}${roundR(x).toFixed(2)}R`;
+const rDir = (x) => (roundR(x) > 0 ? "up" : roundR(x) < 0 ? "down" : "");
+
+async function loadJournal() {
+  if (!authed()) return null;
+  const orders = await tradeFetch("GET", "/v2/orders?status=all&limit=500&direction=desc");
+  const filled = orders
+    .filter((o) => Number(o.filled_qty) > 0 && Number(o.filled_avg_price) > 0)
+    .sort((a, b) => String(a.filled_at || "").localeCompare(String(b.filled_at || "")));
+
+  const lots = new Map();
+  const closed = [];
+  for (const o of filled) {
+    const qty = Number(o.filled_qty);
+    const px = Number(o.filled_avg_price);
+    const day = String(o.filled_at || o.submitted_at || "").slice(0, 10);
+    if (o.side === "buy") {
+      const tag = readJournalId(o.client_order_id);
+      if (!lots.has(o.symbol)) lots.set(o.symbol, []);
+      lots.get(o.symbol).push({
+        symbol: o.symbol, qty, entry: px, opened: day,
+        stop: tag ? tag.stop : null, target: tag ? tag.target : null, setup: tag ? tag.setup : null,
+      });
+      continue;
+    }
+    let left = qty;
+    const queue = lots.get(o.symbol) || [];
+    while (left > 1e-9 && queue.length) {
+      const lot = queue[0];
+      const take = Math.min(left, lot.qty);
+      const risk = lot.stop && lot.entry > lot.stop ? lot.entry - lot.stop : null;
+      closed.push({
+        symbol: o.symbol, setup: lot.setup, qty: take,
+        entry: lot.entry, exit: px, opened: lot.opened, closed: day,
+        r: risk ? (px - lot.entry) / risk : null,
+      });
+      lot.qty -= take;
+      left -= take;
+      if (lot.qty <= 1e-9) queue.shift();
+    }
+    if (left > 1e-9) closed.push({ symbol: o.symbol, setup: null, qty: left, entry: null, exit: px, opened: null, closed: day, r: null });
+  }
+
+  const open = [];
+  for (const [symbol, queue] of lots) {
+    const live = (state.risk && state.risk.positions[symbol] && state.risk.positions[symbol].price) || null;
+    for (const lot of queue) {
+      if (lot.qty <= 1e-9) continue;
+      const risk = lot.stop && lot.entry > lot.stop ? lot.entry - lot.stop : null;
+      open.push({ ...lot, price: live, r: risk && live ? (live - lot.entry) / risk : null });
+    }
+  }
+  state.journal = { closed, open };
+  renderJournal();
+  return state.journal;
+}
+
+function journalStats(rows) {
+  const tagged = rows.filter((x) => x.r !== null);
+  if (!tagged.length) return null;
+  const wins = tagged.filter((x) => x.r > 0);
+  const losses = tagged.filter((x) => x.r <= 0);
+  const total = tagged.reduce((a, x) => a + x.r, 0);
+  return {
+    n: tagged.length,
+    untagged: rows.length - tagged.length,
+    expectancy: total / tagged.length,
+    totalR: total,
+    winRate: wins.length / tagged.length,
+    avgWin: wins.length ? wins.reduce((a, x) => a + x.r, 0) / wins.length : 0,
+    avgLoss: losses.length ? losses.reduce((a, x) => a + x.r, 0) / losses.length : 0,
+  };
+}
+
+function renderJournal() {
+  const J = state.journal;
+  const rowsEl = el("journal-rows");
+  if (!J) return;
+  const s = journalStats(J.closed);
+  const openTagged = J.open.filter((o) => o.setup).length;
+  el("journal-tag").textContent = s ? `${s.n} tagged` : openTagged ? `${openTagged} open` : "untagged only";
+  el("journal-stats").textContent = s
+    ? `expectancy ${fmtR(s.expectancy)}/trade · win ${Math.round(s.winRate * 100)}% · ${s.untagged} untagged fills excluded`
+    : "no tagged trades yet — an entry needs a setup and a stop";
+
+  const cells = (row) => `<div class="jn-row${row.head ? " jn-head" : ""}">` +
+    `<span class="jn-date">${row.date}</span>` +
+    `<span class="jn-sym">${row.symbol}</span>` +
+    `<span class="jn-setup">${row.setup}</span>` +
+    `<span class="jn-px">${row.px}</span>` +
+    `<span class="jn-r ${row.dir || ""}">${row.r}</span></div>`;
+
+  const out = [cells({ head: true, date: "date", symbol: "sym", setup: "setup", px: "entry→exit", r: "R" })];
+  const openLots = [...J.open].sort((a, b) => Number(Boolean(b.setup)) - Number(Boolean(a.setup)));
+  for (const lot of openLots.slice(0, 4)) {
+    out.push(cells({
+      date: lot.opened.slice(5), symbol: lot.symbol, setup: lot.setup || "untagged",
+      px: `${fmtPrice(lot.entry)}→open`, r: lot.r === null ? "—" : fmtR(lot.r),
+      dir: lot.r === null ? "" : rDir(lot.r),
+    }));
+  }
+  for (const t of [...J.closed].reverse().slice(0, 14)) {
+    out.push(cells({
+      date: (t.closed || "").slice(5), symbol: t.symbol, setup: t.setup || "untagged",
+      px: t.entry === null ? `→${fmtPrice(t.exit)}` : `${fmtPrice(t.entry)}→${fmtPrice(t.exit)}`,
+      r: t.r === null ? "—" : fmtR(t.r),
+      dir: t.r === null ? "" : rDir(t.r),
+    }));
+  }
+  rowsEl.innerHTML = out.join("");
+  el("journal-note").textContent = s
+    ? `${s.n} trades · avg win ${fmtR(s.avgWin)} · avg loss ${fmtR(s.avgLoss)} · total ${fmtR(s.totalR)}` +
+      (s.n < 30 ? ` · ${30 - s.n} more before the expectancy means anything` : "") + "."
+    : "setup and stop are written into the order's client_order_id, so the record lives on Alpaca rather than this browser.";
+}
+
+async function runJournal() {
+  const J = (await loadJournal()) || state.journal;
+  if (!J) return chatBubble("bot", "Connect your keys to read the journal.");
+  const s = journalStats(J.closed);
+  if (!J.closed.length && !J.open.length) return chatBubble("bot", "Journal is empty — no fills yet.");
+  const openTagged = J.open.filter((o) => o.setup).length;
+  const lines = [];
+  if (s) {
+    lines.push(`Expectancy ${fmtR(s.expectancy)}/trade over ${s.n} tagged trades · win ${Math.round(s.winRate * 100)}% · total ${fmtR(s.totalR)}`);
+    lines.push(`Avg win ${fmtR(s.avgWin)} · avg loss ${fmtR(s.avgLoss)} · ${s.untagged} untagged (no stop, no R)`);
+    if (s.n < 30) lines.push(`${30 - s.n} more trades before the expectancy means anything.`);
+  } else {
+    lines.push(`No closed tagged trades yet${openTagged ? ` — ${openTagged} open with a stop` : ""}.`);
+    lines.push("An entry needs a setup and a stop to produce R.");
+  }
+  const openLines = J.open.filter((o) => o.setup).slice(0, 3)
+    .map((o) => `open ${o.symbol} ${o.setup} ${fmtPrice(o.entry)} · stop ${fmtPrice(o.stop)} · ${o.r === null ? "—" : fmtR(o.r)}`);
+  if (openLines.length) lines.push("", ...openLines);
+  const recent = [...J.closed].reverse().slice(0, 5).map((t) => `${(t.closed || "").slice(0, 10)} ${t.symbol} ${t.setup || "untagged"} ${fmtPrice(t.entry)}→${fmtPrice(t.exit)} ${t.r === null ? "—" : fmtR(t.r)}`);
+  if (recent.length) lines.push("", "Recent:", ...recent);
+  chatBubble("bot", lines.join("\n"));
+}
+
 /* ---------------- pre-trade guard ---------------- */
 async function refPrice(sym, plan) {
   const held = state.risk && state.risk.positions[sym];
@@ -1252,6 +1460,25 @@ async function preTradeCheck(plan) {
 
   if (isBuy && equity > 0) {
     const price = await refPrice(plan.symbol, plan);
+    const stop = Number(plan.protect);
+    if (!plan.setup) {
+      add("fail", "Setup", "name a setup — breadth, trend, trim or manual");
+    } else if (!(stop > 0)) {
+      add("fail", "Stop", "no invalidation level means size zero — set a stop");
+    } else if (price && stop >= price) {
+      add("fail", "Stop", `stop ${fmtPrice(stop)} is not below the ${fmtPrice(price)} reference price`);
+    } else if (price) {
+      const perShare = price - stop;
+      const unit = equity * RISK_LIMITS.riskPerTrade;
+      const suggest = Math.max(1, Math.floor(unit / perShare));
+      const qty = plan.qty === undefined || plan.qty === "all" ? null : Number(plan.qty);
+      const oversized = qty !== null && qty > suggest * 1.5;
+      add(oversized ? "warn" : "pass", "Setup & stop",
+        `${plan.setup} · stop ${fmtPrice(stop)} · ${fmtPrice(perShare)}/sh risk · 0.5% unit ≈ ${suggest} sh` +
+        (oversized ? ` · ${qty} sh is above it` : ""));
+    } else {
+      add("warn", "Setup & stop", `${plan.setup} · stop ${fmtPrice(stop)} · no reference price to size against`);
+    }
     const notional = plan.notional ? Number(plan.notional) : plan.qty && price ? Number(plan.qty) * price : null;
     if (notional === null) {
       add("warn", "Name weight", "no reference price — size check skipped");
@@ -1288,6 +1515,8 @@ const CHAT_STOPWORDS = new Set([
   "NOW", "JUST", "GET", "WOULD", "LIKE", "EXTENDED", "HOURS", "AFTER", "PRE", "DOLLAR", "DOLLARS", "USD",
   "BUCKS", "PRICE", "QUOTE", "LAST", "POSITION", "POSITIONS", "HOLDINGS", "PORTFOLIO", "ORDER", "ORDERS",
   "OPEN", "CANCEL", "HELP", "AND", "TO", "WANT", "SYMBOL", "STOCK", "SHARES.",
+  "SETUP", "BREADTH", "TREND", "MANUAL", "PROTECT", "INVALIDATION", "TARGET", "TP", "SL", "JOURNAL",
+  "ENTRY", "EXIT", "SIZE", "STOPLOSS",
 ]);
 const NUMBER_WORDS = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
 
@@ -1296,7 +1525,8 @@ const CHAT_HELP =
   "• buy 1 AAPL · sell 2 MSFT\n" +
   "• buy $500 of NVDA · sell all NVDA\n" +
   "• buy 1 TSLA limit 340 · sell 1 AMD gtc\n" +
-  "• risk · limits · sharia · sharia add XYZ\n" +
+  "• buy 3 AAPL setup breadth protect 275 target 300\n" +
+  "• risk · limits · journal · sharia · sharia add XYZ\n" +
   "• positions · open orders · price SPY\n" +
   "• cancel all · cancel 3f2a9c1e";
 
@@ -1341,6 +1571,21 @@ function parseOrderCommand(text) {
     plan.stop = Number(stopM[1]);
     t = t.replace(stopM[0], " ");
   }
+  const protectM = t.match(/\b(?:protect|invalidation|sl)\s*\$?(\d+(?:\.\d+)?)/);
+  if (protectM) {
+    plan.protect = Number(protectM[1]);
+    t = t.replace(protectM[0], " ");
+  }
+  const targetM = t.match(/\b(?:target|tp)\s*\$?(\d+(?:\.\d+)?)/);
+  if (targetM) {
+    plan.target = Number(targetM[1]);
+    t = t.replace(targetM[0], " ");
+  }
+  const setupM = t.match(/\bsetup\s+([a-z]+)/);
+  if (setupM) {
+    plan.setup = setupM[1];
+    t = t.replace(setupM[0], " ");
+  }
 
   const dollarM = t.match(/\$\s?(\d[\d,]*(?:\.\d+)?)/) || t.match(/(\d[\d,]*(?:\.\d+)?)\s*(?:dollars?|usd|bucks)/);
   if (dollarM) {
@@ -1384,6 +1629,9 @@ function describePlan(plan) {
   else bits.push("market");
   bits.push(plan.tif.toUpperCase());
   if (plan.extended) bits.push("extended hours");
+  if (plan.side === "buy" && plan.setup) bits.push(plan.setup);
+  if (plan.side === "buy" && Number(plan.protect) > 0) bits.push(`stop ${fmtPrice(plan.protect)}`);
+  if (plan.side === "buy" && Number(plan.target) > 0) bits.push(`target ${fmtPrice(plan.target)}`);
   bits.push(state.env === "live" ? "LIVE ACCOUNT" : "paper");
   const note = plan.qty === "all" ? "\nThis closes the whole position at market." : "";
   return `Ready to send: ${bits.join(" · ")}${note}`;
@@ -1395,41 +1643,111 @@ function describeOrderResult(order) {
   return `${order.side.toUpperCase()} ${size} · ${order.type} · ${fill} · id ${String(order.id).slice(0, 8)}`;
 }
 
+/* Buy plans carry their setup, stop and target in the bubble: the policy says an
+   entry without an invalidation level gets size zero, so the guard demands one
+   and the inputs re-run the checks as they change. */
+function planFields(plan, price, onChange) {
+  const wrap = document.createElement("div");
+  wrap.className = "plan-journal";
+  const field = (text) => {
+    const label = document.createElement("label");
+    label.textContent = text;
+    return label;
+  };
+
+  const setupField = field("Setup");
+  const select = document.createElement("select");
+  for (const [value, text] of JOURNAL_SETUPS) select.appendChild(new Option(text, value));
+  select.value = plan.setup || "breadth";
+  setupField.appendChild(select);
+
+  const stopField = field("Stop");
+  const stopInput = document.createElement("input");
+  stopInput.type = "number";
+  stopInput.step = "0.01";
+  stopInput.min = "0";
+  stopInput.placeholder = "—";
+  if (Number(plan.protect) > 0) stopInput.value = Number(plan.protect).toFixed(2);
+  else if (price) stopInput.value = (price * 0.95).toFixed(2);
+  stopField.appendChild(stopInput);
+
+  const targetField = field("Target");
+  const targetInput = document.createElement("input");
+  targetInput.type = "number";
+  targetInput.step = "0.01";
+  targetInput.min = "0";
+  if (Number(plan.target) > 0) targetInput.value = Number(plan.target).toFixed(2);
+  else if (price) targetInput.value = (price * 1.10).toFixed(2);
+  targetField.appendChild(targetInput);
+
+  const read = () => {
+    plan.setup = select.value;
+    plan.protect = Number(stopInput.value) || undefined;
+    plan.target = Number(targetInput.value) || undefined;
+  };
+  read();
+  for (const node of [select, stopInput, targetInput]) {
+    node.addEventListener("input", () => { read(); onChange(); });
+    node.addEventListener("change", () => { read(); onChange(); });
+  }
+
+  wrap.append(setupField, stopField, targetField);
+  return wrap;
+}
+
 async function showPlan(plan) {
   const bubble = chatBubble("bot plan", describePlan(plan));
-  let checks = [];
-  try {
-    checks = (await preTradeCheck(plan)).checks;
-  } catch (err) {
-    checks = [{ level: "warn", label: "Guard", detail: err.message }];
-  }
-  const blocked = checks.some((c) => c.level === "fail");
-  if (checks.length) {
-    const list = document.createElement("div");
-    list.className = "plan-checks";
-    list.innerHTML = checks.map((c) => `<div class="pc-row pc-${c.level}"><span class="pc-mark">${c.level === "pass" ? "✓" : c.level === "warn" ? "!" : "✕"}</span><span class="pc-label">${c.label}</span><span class="pc-detail">${c.detail}</span></div>`).join("");
-    bubble.appendChild(list);
-  }
-  if (blocked) {
-    const note = document.createElement("div");
-    note.className = "plan-blocked";
-    note.textContent = "Blocked by the risk guard — this plan cannot be sent.";
-    bubble.appendChild(note);
-  }
+  const price = await refPrice(plan.symbol, plan).catch(() => null);
 
+  const list = document.createElement("div");
+  list.className = "plan-checks";
+  const note = document.createElement("div");
+  note.className = "plan-blocked";
+  const hint = document.createElement("p");
+  hint.className = "pj-hint";
   const row = document.createElement("div");
   row.className = "plan-actions";
-  const cancel = document.createElement("button");
-  cancel.className = "btn";
-  cancel.textContent = blocked ? "Dismiss" : "Cancel";
-  cancel.addEventListener("click", () => {
-    row.remove();
-    chatBubble("bot", blocked ? "Nothing was sent." : "Cancelled — nothing was sent.");
-  });
 
-  if (blocked) {
-    row.append(cancel);
-  } else {
+  const updateHint = () => {
+    const stop = Number(plan.protect);
+    const target = Number(plan.target);
+    if (!price) { hint.textContent = "no reference price — stop and target are yours to set"; return; }
+    if (!(stop > 0) || stop >= price) { hint.innerHTML = `set a stop below <b>${fmtPrice(price)}</b> to size this trade`; return; }
+    const perShare = price - stop;
+    const equity = state.risk ? state.risk.equity : 0;
+    const unit = equity * RISK_LIMITS.riskPerTrade;
+    const suggest = Math.max(1, Math.floor(unit / perShare));
+    const rr = target > price ? (target - price) / perShare : null;
+    hint.innerHTML = `risk <b>${fmtPrice(perShare)}</b>/sh · 0.5% unit <b>${fmtMoney(unit)}</b> → <b>${suggest}</b> sh · ` +
+      (rr ? `R:R <b>${rr.toFixed(1)}</b>` : "add a target for R:R");
+  };
+
+  const render = async () => {
+    let checks;
+    try {
+      checks = (await preTradeCheck(plan)).checks;
+    } catch (err) {
+      checks = [{ level: "warn", label: "Guard", detail: err.message }];
+    }
+    list.innerHTML = checks.map((c) => `<div class="pc-row pc-${c.level}"><span class="pc-mark">${c.level === "pass" ? "✓" : c.level === "warn" ? "!" : "✕"}</span><span class="pc-label">${c.label}</span><span class="pc-detail">${c.detail}</span></div>`).join("");
+    const blocked = checks.some((c) => c.level === "fail");
+    note.textContent = blocked ? "Blocked by the risk guard — this plan cannot be sent." : "";
+    note.style.display = blocked ? "block" : "none";
+    updateHint();
+
+    row.innerHTML = "";
+    const cancel = document.createElement("button");
+    cancel.className = "btn";
+    cancel.textContent = blocked ? "Dismiss" : "Cancel";
+    cancel.addEventListener("click", () => {
+      row.remove();
+      chatBubble("bot", blocked ? "Nothing was sent." : "Cancelled — nothing was sent.");
+    });
+    if (blocked) {
+      row.append(cancel);
+      return;
+    }
+
     const live = state.env === "live";
     const send = document.createElement("button");
     send.className = live ? "btn btn-danger" : "btn btn-primary";
@@ -1439,15 +1757,18 @@ async function showPlan(plan) {
       try {
         const result = await submitOrder(plan);
         chatBubble("bot ok", result.closed ? `Closed ${result.symbol} position.` : describeOrderResult(result.order));
-        setTimeout(() => { loadAccount(); refreshRisk(); }, 1200);
+        setTimeout(() => { loadAccount(); refreshRisk(); loadJournal(); }, 1200);
       } catch (err) {
         if (err instanceof AuthError) { openSetup(err.message); return; }
         chatBubble("bot err", `Order rejected: ${err.message}`);
       }
     });
     row.append(send, cancel);
-  }
-  bubble.appendChild(row);
+  };
+
+  if (plan.side === "buy") bubble.appendChild(planFields(plan, price, render));
+  bubble.append(list, note, hint, row);
+  await render();
   chatLog.scrollTop = chatLog.scrollHeight;
 }
 
@@ -1461,6 +1782,7 @@ async function submitOrder(plan) {
   }
   if (plan.notional && plan.type !== "market") throw new Error("Dollar amounts only work with market orders — use a share count instead.");
   const body = { symbol: plan.symbol, side: plan.side, type: plan.type, time_in_force: plan.tif };
+  if (plan.side === "buy" && plan.setup && Number(plan.protect) > 0) body.client_order_id = journalId(plan);
   if (plan.notional) body.notional = String(plan.notional);
   else body.qty = String(plan.qty ?? 1);
   if (plan.type === "limit") body.limit_price = String(plan.limit);
@@ -1558,6 +1880,7 @@ async function handleChat(text) {
       return showPlan(plan);
     }
     if (/\b(price|quote|last)\b/.test(t)) return await runQuote(text);
+    if (/\b(journal|expectancy|r[- ]?multiple|track record)\b/.test(t)) return await runJournal();
     if (/\b(risk|var|exposure|limits?|guard|checks?)\b/.test(t)) return await runRisk();
     if (/\b(sharia|halal)\b/.test(t)) return runSharia(text);
     if (/\b(positions?|holdings?|portfolio)\b/.test(t)) return await runPositions();
@@ -1600,7 +1923,8 @@ async function boot() {
   resizeCharts();
   await Promise.all([loadBars({ resetView: true }), loadWatchlist(), loadAccount(), loadClock()]);
   restartTimers();
-  refreshRisk();
+  await refreshRisk();
+  loadJournal();
 }
 
 resizeCharts();
