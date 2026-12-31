@@ -73,6 +73,32 @@ Every fill is journalled with: date, symbol, side, size, entry, stop, target, se
 the reason. Expectancy in R is measured from the journal, not from memory. A strategy with
 fewer than 30 journalled trades has no measurable expectancy.
 
+### Journal mechanics
+
+Alpaca order objects have no notes field, and browser storage dies with the browser, so the
+plan is written into the order itself via `client_order_id` (max 48 chars, `[A-Za-z0-9_-]`):
+
+```
+j-<setup>-s<stop>-t<target>-<rand>      e.g. j-breadth-s60.00-t80.00-sill
+```
+
+The dashboard's Journal card and the `journal` command read that back from the fills and derive
+R by pairing sells against buys FIFO:
+
+```
+R = (exit - entry) / (entry - stop)
+```
+
+Consequences worth knowing:
+
+- A buy is refused by the guard unless it names a setup and a stop, so every new entry is
+  journalled by construction. The setup names are fixed: `breadth`, `trend`, `trim`, `manual`.
+- Fills made before tagging existed show as `untagged` and are excluded from expectancy —
+  they cannot produce an R because there is no invalidation level to divide by.
+- Partial fills and scale-outs pair FIFO, so a trimmed position produces one R per lot.
+- Deleting an order from Alpaca's history would delete its journal entry. There is no second
+  copy; export before cleaning up.
+
 ## Backtest results, 2022-01-03 → 2026-12-31, 5bps costs
 
 Run with `python3 backtest/momentum.py --diag` (IEX feed, split at 2025-01-01).
