@@ -1278,9 +1278,25 @@ const roundR = (x) => (Math.abs(x) < 0.005 ? 0 : x);
 const fmtR = (x) => `${roundR(x) >= 0 ? "+" : ""}${roundR(x).toFixed(2)}R`;
 const rDir = (x) => (roundR(x) > 0 ? "up" : roundR(x) < 0 ? "down" : "");
 
+/* Alpaca caps a page at 500 orders; an account with a few hundred fills would
+   otherwise lose its oldest lots and pair FIFO against the wrong entry. */
+async function fetchAllOrders(pageSize = 500, maxPages = 6) {
+  const out = [];
+  let after = null;
+  for (let i = 0; i < maxPages; i++) {
+    let path = `/v2/orders?status=all&limit=${pageSize}&direction=asc`;
+    if (after) path += `&after_order_id=${encodeURIComponent(after)}`;
+    const page = await tradeFetch("GET", path);
+    out.push(...page);
+    if (page.length < pageSize) break;
+    after = page[page.length - 1].id;
+  }
+  return out;
+}
+
 async function loadJournal() {
   if (!authed()) return null;
-  const orders = await tradeFetch("GET", "/v2/orders?status=all&limit=500&direction=desc");
+  const orders = await fetchAllOrders();
   const filled = orders
     .filter((o) => Number(o.filled_qty) > 0 && Number(o.filled_avg_price) > 0)
     .sort((a, b) => String(a.filled_at || "").localeCompare(String(b.filled_at || "")));
@@ -1479,6 +1495,21 @@ async function preTradeCheck(plan) {
     } else {
       add("warn", "Setup & stop", `${plan.setup} · stop ${fmtPrice(stop)} · no reference price to size against`);
     }
+    if (Number(plan.target) > 0 && price && Number(plan.target) <= price) {
+      add("fail", "Target", `target ${fmtPrice(plan.target)} is not above the ${fmtPrice(price)} reference price`);
+    }
+    if (stop > 0) {
+      if (canBracket(plan)) {
+        const target = Number(plan.target);
+        add("pass", "Stop armed",
+          `${target > 0 ? "bracket" : "OTO"} at fill · stop ${fmtPrice(stop)}` +
+          (target > 0 ? ` · target ${fmtPrice(target)}` : "") + " · GTC");
+      } else {
+        add("warn", "Stop armed",
+          plan.notional ? "dollar-sized buys carry no bracket — the stop stays a plan, not an order"
+                        : "fractional size carries no bracket — the stop stays a plan, not an order");
+      }
+    }
     const notional = plan.notional ? Number(plan.notional) : plan.qty && price ? Number(plan.qty) * price : null;
     if (notional === null) {
       add("warn", "Name weight", "no reference price — size check skipped");
@@ -1640,7 +1671,9 @@ function describePlan(plan) {
 function describeOrderResult(order) {
   const size = order.qty ? `${order.qty} ${order.symbol}` : `$${order.notional} ${order.symbol}`;
   const fill = order.filled_avg_price ? `filled ${fmtPrice(order.filled_avg_price)}` : `${order.status} · not filled yet`;
-  return `${order.side.toUpperCase()} ${size} · ${order.type} · ${fill} · id ${String(order.id).slice(0, 8)}`;
+  const cls = order.order_class && order.order_class !== "simple"
+    ? ` · ${order.order_class} (${(order.legs || []).length} legs)` : "";
+  return `${order.side.toUpperCase()} ${size} · ${order.type}${cls} · ${fill} · id ${String(order.id).slice(0, 8)}`;
 }
 
 /* Buy plans carry their setup, stop and target in the bubble: the policy says an
@@ -1719,7 +1752,8 @@ async function showPlan(plan) {
     const suggest = Math.max(1, Math.floor(unit / perShare));
     const rr = target > price ? (target - price) / perShare : null;
     hint.innerHTML = `risk <b>${fmtPrice(perShare)}</b>/sh · 0.5% unit <b>${fmtMoney(unit)}</b> → <b>${suggest}</b> sh · ` +
-      (rr ? `R:R <b>${rr.toFixed(1)}</b>` : "add a target for R:R");
+      (rr ? `R:R <b>${rr.toFixed(1)}</b>` : "add a target for R:R") +
+      (canBracket(plan) ? " · stop <b>armed</b> as a resting order" : " · stop is a plan only");
   };
 
   const render = async () => {
@@ -1756,7 +1790,9 @@ async function showPlan(plan) {
       row.remove();
       try {
         const result = await submitOrder(plan);
-        chatBubble("bot ok", result.closed ? `Closed ${result.symbol} position.` : describeOrderResult(result.order));
+        const base = result.closed ? `Closed ${result.symbol} position.` : describeOrderResult(result.order);
+        const note = result.cancelled ? ` Cancelled ${result.cancelled} standing order${result.cancelled === 1 ? "" : "s"} first.` : "";
+        chatBubble("bot ok", base + note);
         setTimeout(() => { loadAccount(); refreshRisk(); loadJournal(); }, 1200);
       } catch (err) {
         if (err instanceof AuthError) { openSetup(err.message); return; }
@@ -1772,15 +1808,60 @@ async function showPlan(plan) {
   chatLog.scrollTop = chatLog.scrollHeight;
 }
 
+/* Every live order on the symbol goes before a sell: a resting exit leg is a
+   sell order that would borrow and short against a flat position, and a parked
+   entry would fill after its own legs were cancelled, leaving it naked.
+   Exits are an OCO pair, so cancelling one leg takes the other with it — hence
+   the re-check, which must come back empty before the sell is allowed through. */
+async function cancelExitLegs(symbol) {
+  const LIVE = new Set(["new", "accepted", "held", "pending_new", "partially_filled", "accepted_for_bidding", "pending_replace"]);
+  const findExits = async () => {
+    const recent = await tradeFetch("GET", "/v2/orders?status=all&limit=100&direction=desc&nested=true");
+    const exits = new Map();
+    for (const o of recent) {
+      for (const x of [o, ...(o.legs || [])]) {
+        if (x.symbol === symbol && LIVE.has(x.status)) exits.set(x.id, x);
+      }
+    }
+    return exits;
+  };
+
+  const before = await findExits();
+  for (const id of before.keys()) {
+    try { await tradeFetch("DELETE", `/v2/orders/${id}`); } catch (_) { /* OCO cascade may beat us */ }
+  }
+  if (!before.size) return 0;
+
+  for (let i = 0; i < 4; i++) {
+    const left = await findExits();
+    if (!left.size) return before.size;
+    if (i === 3) throw new Error(`${left.size} standing order${left.size === 1 ? "" : "s"} could not be cancelled — sell aborted rather than risk a short`);
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  return before.size;
+}
+
+const canBracket = (plan) =>
+  plan.side === "buy" &&
+  Number(plan.protect) > 0 &&
+  !plan.notional &&
+  !plan.extended &&
+  (plan.type === "market" || plan.type === "limit") &&
+  Number.isInteger(Number(plan.qty ?? 1));
+
 async function submitOrder(plan) {
   const { checks } = await preTradeCheck(plan);
   const fail = checks.find((c) => c.level === "fail");
   if (fail) throw new Error(`${fail.label}: ${fail.detail}`);
+
+  let cancelled = 0;
+  if (plan.side === "sell") cancelled = await cancelExitLegs(plan.symbol);
   if (plan.qty === "all") {
     await tradeFetch("DELETE", `/v2/positions/${encodeURIComponent(plan.symbol)}`);
-    return { closed: true, symbol: plan.symbol };
+    return { closed: true, symbol: plan.symbol, cancelled };
   }
   if (plan.notional && plan.type !== "market") throw new Error("Dollar amounts only work with market orders — use a share count instead.");
+
   const body = { symbol: plan.symbol, side: plan.side, type: plan.type, time_in_force: plan.tif };
   if (plan.side === "buy" && plan.setup && Number(plan.protect) > 0) body.client_order_id = journalId(plan);
   if (plan.notional) body.notional = String(plan.notional);
@@ -1788,8 +1869,17 @@ async function submitOrder(plan) {
   if (plan.type === "limit") body.limit_price = String(plan.limit);
   if (plan.type === "stop") body.stop_price = String(plan.stop);
   if (plan.extended) body.extended_hours = true;
+
+  if (canBracket(plan)) {
+    const target = Number(plan.target);
+    body.time_in_force = "gtc";
+    body.order_class = target > 0 ? "bracket" : "oto";
+    body.stop_loss = { stop_price: String(plan.protect) };
+    if (target > 0) body.take_profit = { limit_price: String(target) };
+  }
+
   const order = await tradeFetch("POST", "/v2/orders", body);
-  return { closed: false, order };
+  return { closed: false, order, cancelled };
 }
 
 async function runCancel(t) {
