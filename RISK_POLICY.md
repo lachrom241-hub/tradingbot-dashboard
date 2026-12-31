@@ -20,8 +20,10 @@ advice; the numbers are starting points to be reviewed, not optima.
 | Daily loss | stop opening new risk at −2% of equity | `RISK_LIMITS.dailyLossLimit`, guard blocks buys |
 | Short exposure | none; sell qty ≤ held qty | guard blocks |
 | Sharia admissibility | allowlist only | guard blocks unvetted buys |
-| Risk per trade (entry to stop) | 0.5% of equity | **manual** — no stop field yet |
+| Risk per trade (entry to stop) | 0.5% of equity | guard warns when size exceeds 1.5× the unit |
+| Stop armed at the broker | every entry that names a stop | guard fails without a setup and stop; bracket sent automatically |
 | Sector weight | 25% | **manual** — no sector data in the API |
+| Re-screen age | 365 days | guard warns on a stale attestation |
 
 Existing positions are grandfathered: the weight and variance caps bind on new or increased
 positions, not on mark-to-market drift. The Risk panel turns amber within 20% of the variance
@@ -50,9 +52,13 @@ Two screens, applied before a name is added to the vetted list:
 
 The dashboard cannot run these: Alpaca's market-data API carries no balance-sheet or revenue
 breakdown. `HALAL_FUNDS`-style ETF entries (HLAL, SPUS) are screened products; everything else
-must be added by hand with `sharia add SYMBOL` in the Order desk, which is an attestation that
-the two screens above were run. The list lives in browser localStorage per device — it is not
-an account setting and does not sync.
+must be added by hand with `sharia add SYMBOL <the ratios you computed>` in the Order desk, which
+is an attestation that the two screens above were run. The date and the basis are stored with the
+entry, and `sharia` prints the list with the age of each screen. The list lives in browser
+localStorage per device — it is not an account setting and does not sync.
+
+`VETTING.md` holds the working screen, the current shortlist of candidate names and the
+verification steps for each ratio.
 
 Incidental non-compliant income inside a compliant holding is purified by donating the
 corresponding share of dividends, rather than by avoiding the holding.

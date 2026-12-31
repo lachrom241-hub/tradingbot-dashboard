@@ -1248,11 +1248,32 @@ function renderRisk() {
 }
 
 /* ---------------- Sharia allowlist ---------------- */
-function shariaVetted() {
-  try { return new Set(JSON.parse(store.get("alpaca.sharia") || "[]")); } catch (_) { return new Set(); }
+/* An attestation is only worth the evidence attached to it, so each entry keeps
+   the date it was screened. The dashboard cannot compute the ratio screens — the
+   API carries no balance sheet — so this records a human check, not a computation. */
+const todayISO = () => new Date().toISOString().slice(0, 10);
+const daysSince = (date) => {
+  const then = Date.parse(`${date}T00:00:00Z`);
+  return Number.isNaN(then) ? null : Math.floor((Date.now() - then) / 86400000);
+};
+
+function shariaRecords() {
+  let raw;
+  try { raw = JSON.parse(store.get("alpaca.sharia") || "[]"); } catch (_) { return []; }
+  return (Array.isArray(raw) ? raw : [])
+    .map((x) => (typeof x === "string"
+      ? { sym: x.toUpperCase(), date: "", note: "" }
+      : { sym: String(x.sym || "").toUpperCase(), date: String(x.date || ""), note: String(x.note || "") }))
+    .filter((r) => r.sym);
 }
-function saveSharia(set) { store.set("alpaca.sharia", JSON.stringify([...set])); }
+const shariaVetted = () => new Set(shariaRecords().map((r) => r.sym));
+const saveSharia = (records) => store.set("alpaca.sharia", JSON.stringify(records));
 const isShariaVetted = (sym) => HALAL_FUNDS.has(sym) || shariaVetted().has(sym);
+
+function vetSharia(sym, note) {
+  saveSharia([...shariaRecords().filter((r) => r.sym !== sym), { sym, date: todayISO(), note }]);
+}
+const dropSharia = (sym) => saveSharia(shariaRecords().filter((r) => r.sym !== sym));
 
 /* ---------------- journal ---------------- */
 /* Entries are tagged in Alpaca's client_order_id (max 48 chars, [A-Za-z0-9_-]):
@@ -1451,10 +1472,16 @@ async function preTradeCheck(plan) {
   const held = (R && R.positions[plan.symbol]) || { qty: 0, mv: 0 };
   const isBuy = plan.side === "buy";
 
-  if (isShariaVetted(plan.symbol)) {
-    add("pass", "Sharia", HALAL_FUNDS.has(plan.symbol) ? "screened fund" : "on your vetted list");
+  const record = shariaRecords().find((r) => r.sym === plan.symbol);
+  if (HALAL_FUNDS.has(plan.symbol)) {
+    add("pass", "Sharia", "screened fund");
+  } else if (record) {
+    const age = record.date ? daysSince(record.date) : null;
+    const stale = age !== null && age > 365;
+    add(stale ? "warn" : "pass", "Sharia",
+      stale ? `vetted ${record.date}, ${age} days ago — re-screen due` : `vetted ${record.date || "undated"}${record.note ? ` · ${record.note}` : ""}`);
   } else if (isBuy) {
-    add("fail", "Sharia", `${plan.symbol} not vetted — screen it, then "sharia add ${plan.symbol}"`);
+    add("fail", "Sharia", `${plan.symbol} not vetted — see VETTING.md, then "sharia add ${plan.symbol}"`);
   } else {
     add("pass", "Sharia", `${plan.symbol} unvetted; reducing exposure is allowed`);
   }
@@ -1928,24 +1955,39 @@ async function runRisk() {
     `gross ${Math.round(RISK_LIMITS.maxGross * 100)}% · day loss ${Math.round(RISK_LIMITS.dailyLossLimit * 100)}%`);
 }
 
+function shariaTable() {
+  const recs = shariaRecords().sort((a, b) => a.sym.localeCompare(b.sym));
+  if (!recs.length) return "Vetted list is empty.";
+  const rows = recs.map((r) => {
+    const age = r.date ? daysSince(r.date) : null;
+    const flag = age === null ? "undated" : age > 365 ? `re-screen (${age}d)` : `${age}d`;
+    return `${r.sym.padEnd(6)} ${(r.date || "—").padEnd(11)} ${flag.padEnd(18)} ${r.note || ""}`.trimEnd();
+  });
+  return ["SYM    VETTED      AGE                BASIS", ...rows].join("\n");
+}
+
 function runSharia(text) {
   const m = text.match(/sharia\s+(?:add|vet|remove|drop)\s+\$?([A-Za-z.]{1,6})/i);
-  const set = shariaVetted();
   if (m) {
     const sym = m[1].toUpperCase();
-    const removing = /remove|drop/i.test(m[0]);
-    if (removing) set.delete(sym); else set.add(sym);
-    saveSharia(set);
+    if (/remove|drop/i.test(m[0])) {
+      dropSharia(sym);
+      renderRisk();
+      return chatBubble("bot ok", `${sym} removed from your vetted list.`);
+    }
+    const note = text.replace(/^.*?sharia\s+(?:add|vet)\s+\$?[A-Za-z.]{1,6}/i, "").trim();
+    vetSharia(sym, note);
     renderRisk();
-    return chatBubble("bot ok", `${sym} ${removing ? "removed from" : "added to"} your vetted list.`);
+    return chatBubble("bot ok",
+      `${sym} vetted ${todayISO()}${note ? ` · ${note}` : ""}. ` +
+      "The date is recorded so the screen gets repeated after a year.\n" + shariaTable());
   }
   const held = state.risk ? Object.keys(state.risk.positions) : [];
   const rows = held.map((s) => `${s} ${isShariaVetted(s) ? "✓" : "✗"}`);
   chatBubble("bot",
-    `Screened funds: ${[...HALAL_FUNDS].join(", ")}\n` +
-    `Vetted list: ${[...set].sort().join(", ") || "empty"}\n` +
+    `Screened funds: ${[...HALAL_FUNDS].join(", ")}\n${shariaTable()}\n` +
     (rows.length ? `Holdings: ${rows.join(" · ")}\n` : "") +
-    `Vet a name with "sharia add XYZ" only after the business screen and the debt <30% / interest income <5% ratios.`);
+    `Vet a name with "sharia add XYZ business screen, debt 12% of assets" only after all three ratios in VETTING.md.`);
 }
 
 async function runQuote(text) {
