@@ -178,6 +178,33 @@ body {
 .wl-vol { font-family: var(--mono); font-size: 11px; color: var(--muted); text-align: right; }
 .up { color: var(--up); } .down { color: var(--down); } .flat { color: var(--muted); }
 
+/* risk panel */
+.risk-bars { display: flex; flex-direction: column; margin-top: 12px; }
+.rk-row {
+  display: grid; grid-template-columns: 52px 1fr 42px; gap: 8px; align-items: center;
+  padding: 6px 4px; border-top: 1px solid var(--line); font-family: var(--mono); font-size: 11.5px;
+}
+.rk-sym { color: #cfd9e8; font-weight: 600; }
+.rk-track { position: relative; height: 6px; border-radius: 3px; background: rgba(255,255,255,.07); overflow: hidden; }
+.rk-fill { position: absolute; top: 0; bottom: 0; left: 0; border-radius: 3px; background: var(--accent); }
+.rk-row.is-watch .rk-fill { background: #f0a53f; }
+.rk-row.is-over .rk-fill { background: var(--down); }
+.rk-val { text-align: right; color: var(--muted); }
+.rk-row.is-over .rk-val { color: #ffb4b0; }
+.rk-cap { position: absolute; top: 0; bottom: 0; width: 1px; background: rgba(255,255,255,.5); }
+.risk-note { margin: 10px 0 0; font-size: 10.5px; line-height: 1.55; color: var(--muted); font-family: var(--mono); }
+
+/* pre-trade checks */
+.plan-checks { margin-top: 9px; display: flex; flex-direction: column; gap: 3px; font-family: var(--mono); font-size: 10.5px; }
+.pc-row { display: grid; grid-template-columns: 10px 74px 1fr; gap: 6px; align-items: baseline; }
+.pc-pass .pc-mark { color: var(--up); }
+.pc-warn .pc-mark { color: #f0a53f; }
+.pc-fail .pc-mark { color: var(--down); }
+.pc-fail .pc-label, .pc-fail .pc-detail { color: #ffb4b0; }
+.pc-label { color: #b9c6d8; }
+.pc-detail { color: var(--muted); word-break: break-word; }
+.plan-blocked { margin-top: 8px; font-family: var(--mono); font-size: 11px; color: #ffb4b0; }
+
 .banner {
   padding: 10px 20px; background: rgba(239,83,80,.12); border-bottom: 1px solid rgba(239,83,80,.35);
   color: #ffc9c5; font-size: 12.5px; font-family: var(--mono);
@@ -337,6 +364,21 @@ body {
       <div class="positions" id="positions"></div>
     </section>
 
+    <section class="card">
+      <div class="card-head">
+        <h2>Risk</h2>
+        <span class="card-tag" id="risk-tag">—</span>
+      </div>
+      <div class="acct-grid">
+        <div class="acct-item"><span class="stat-label">Portfolio vol (ann)</span><span class="acct-value small" id="risk-vol">—</span></div>
+        <div class="acct-item"><span class="stat-label">1d VaR 95%</span><span class="acct-value small" id="risk-var95">—</span></div>
+        <div class="acct-item"><span class="stat-label">1d VaR 99%</span><span class="acct-value small" id="risk-var99">—</span></div>
+        <div class="acct-item"><span class="stat-label">Invested · cash</span><span class="acct-value small" id="risk-gross">—</span></div>
+      </div>
+      <div class="risk-bars" id="risk-bars"><div class="pos-empty">loading…</div></div>
+      <p class="risk-note" id="risk-note">—</p>
+    </section>
+
     <section class="card chat-card">
       <div class="card-head">
         <h2>Order desk</h2>
@@ -389,6 +431,15 @@ const VOL_MA_WINDOW = 20;
 const WATCHLIST = ["AAPL", "MSFT", "NVDA", "SPY", "TSLA", "AMD", "META", "QQQ"];
 const COLORS = { up: "#26a69a", down: "#ef5350", ma: "#f0a53f", grid: "rgba(255,255,255,0.05)", text: "#8794a8" };
 
+/* Risk policy. Weight caps are fractions of equity; the risk cell is a share of
+   portfolio variance, so a 48%-vol name gets a smaller dollar slot than a 20%-vol one.
+   Screens run on the browser only — Alpaca's data has no balance-sheet fields, so the
+   Sharia side is a manual allowlist (HALAL_FUNDS plus whatever the user vets). */
+const RISK_LIMITS = { maxNameWeight: 0.10, maxRiskShare: 0.25, maxGross: 0.80, dailyLossLimit: 0.02 };
+const RISK_LOOKBACK_DAYS = 400;
+const MIN_RETURNS = 30;
+const HALAL_FUNDS = new Set(["HLAL", "SPUS"]);
+
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch (_) {} },
@@ -409,6 +460,9 @@ const state = {
   volumeMa: [],
   loadedKey: "",
   timers: {},
+  risk: null,
+  dayPl: 0,
+  lastEquity: 0,
 };
 
 const el = (id) => document.getElementById(id);
@@ -796,6 +850,8 @@ async function loadAccount() {
     const [acct, positions] = await Promise.all([apiGet(base, "/v2/account"), apiGet(base, "/v2/positions")]);
     const equity = Number(acct.equity || 0), lastEquity = Number(acct.last_equity || 0);
     const dayPl = equity - lastEquity;
+    state.dayPl = dayPl;
+    state.lastEquity = lastEquity;
     const unrealized = positions.reduce((a, p) => a + Number(p.unrealized_pl || 0), 0);
     el("acct-status").textContent = acct.status || "—";
     el("acct-equity").textContent = fmtMoney(equity);
@@ -842,6 +898,7 @@ function restartTimers() {
   state.timers.bars = setInterval(() => loadBars(), 5000);
   state.timers.watch = setInterval(loadWatchlist, 15000);
   state.timers.account = setInterval(loadAccount, 20000);
+  state.timers.risk = setInterval(refreshRisk, 300000);
   state.timers.clock = setInterval(loadClock, 30000);
 }
 
@@ -967,6 +1024,260 @@ priceChart.subscribeCrosshairMove((param) => {
   if (bar) renderLegend(bar);
 });
 
+/* ---------------- risk engine ---------------- */
+const mean = (v) => v.reduce((a, b) => a + b, 0) / v.length;
+function covariance(xs, ys) {
+  const mx = mean(xs), my = mean(ys);
+  let s = 0;
+  for (let i = 0; i < xs.length; i++) s += (xs[i] - mx) * (ys[i] - my);
+  return s / (xs.length - 1);
+}
+
+async function fetchDailyCloses(symbols, days) {
+  const start = new Date(Date.now() - days * 864e5).toISOString().slice(0, 10);
+  let lastErr = null;
+  for (const feed of [...new Set([state.feed, "iex"])]) {
+    try {
+      const out = {};
+      let token = null;
+      for (let page = 0; page < 6; page++) {
+        const params = { symbols: symbols.join(","), timeframe: "1Day", start, limit: 1000, sort: "asc", adjustment: "split", feed };
+        if (token) params.page_token = token;
+        const data = await apiGet(DATA, "/v2/stocks/bars", params);
+        Object.entries(data.bars || {}).forEach(([sym, rows]) => { (out[sym] = out[sym] || []).push(...normalizeBars(rows)); });
+        token = data.next_page_token;
+        if (!token) break;
+      }
+      if (Object.keys(out).length) return out;
+    } catch (err) {
+      if (err instanceof AuthError) throw err;
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("daily bars unavailable");
+}
+
+function returnsByDay(rows) {
+  const sorted = (rows || []).slice().sort((a, b) => a.t - b.t);
+  const out = new Map();
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = sorted[i - 1].c;
+    if (prev > 0) out.set(etDay(new Date(sorted[i].t * 1000)), sorted[i].c / prev - 1);
+  }
+  return out;
+}
+
+function pairCov(a, b) {
+  const R = state.risk;
+  if (!R || !R.ret[a] || !R.ret[b]) return NaN;
+  const key = a < b ? `${a}|${b}` : `${b}|${a}`;
+  if (R.pair.has(key)) return R.pair.get(key);
+  const xs = [], ys = [];
+  R.ret[a].forEach((x, day) => {
+    const y = R.ret[b].get(day);
+    if (y !== undefined) { xs.push(x); ys.push(y); }
+  });
+  const value = xs.length < MIN_RETURNS ? NaN : covariance(xs, ys);
+  R.pair.set(key, value);
+  return value;
+}
+
+async function ensureReturns(sym) {
+  const R = state.risk;
+  if (!R || R.ret[sym]) return;
+  try {
+    const hist = await fetchDailyCloses([sym], RISK_LOOKBACK_DAYS);
+    R.ret[sym] = returnsByDay(hist[sym]);
+  } catch (_) {
+    R.ret[sym] = new Map();
+  }
+}
+
+function riskShareOf(sym, weights) {
+  const names = Object.keys(weights);
+  let portVar = 0, covSum = 0;
+  for (const a of names) {
+    const ca = pairCov(sym, a);
+    if (Number.isNaN(ca)) return NaN;
+    covSum += weights[a] * ca;
+    for (const b of names) {
+      const cab = pairCov(a, b);
+      if (!Number.isNaN(cab)) portVar += weights[a] * weights[b] * cab;
+    }
+  }
+  return portVar > 0 ? (weights[sym] * covSum) / portVar : NaN;
+}
+
+async function loadRisk() {
+  if (!authed()) return null;
+  const base = TRADING[state.env] || TRADING.paper;
+  const [acct, positions] = await Promise.all([apiGet(base, "/v2/account"), apiGet(base, "/v2/positions")]);
+  const equity = Number(acct.equity || 0);
+  const model = {
+    at: Date.now(), equity, var: 0, volAnn: null, var95: null, var99: null,
+    w: {}, positions: {}, riskShare: {}, gross: 0, ret: {}, pair: new Map(), empty: true, days: 0,
+  };
+  state.risk = model;
+  positions.forEach((p) => {
+    model.positions[p.symbol] = {
+      qty: Number(p.qty || 0), mv: Number(p.market_value || 0),
+      price: Number(p.current_price) || null, upl: Number(p.unrealized_pl || 0),
+    };
+  });
+  const held = positions.filter((p) => Number(p.market_value) > 0).map((p) => p.symbol);
+  if (!held.length || !(equity > 0)) return model;
+
+  const hist = await fetchDailyCloses(held, RISK_LOOKBACK_DAYS);
+  held.forEach((sym) => { model.ret[sym] = returnsByDay(hist[sym]); });
+  model.days = Math.min(...held.map((s) => model.ret[s].size));
+  if (!(model.days >= MIN_RETURNS)) return model;
+
+  held.forEach((sym) => { model.w[sym] = model.positions[sym].mv / equity; });
+  model.gross = held.reduce((a, s) => a + model.w[s], 0);
+
+  let variance = 0;
+  for (const a of held) {
+    for (const b of held) {
+      const c = pairCov(a, b);
+      if (!Number.isNaN(c)) variance += model.w[a] * model.w[b] * c;
+    }
+  }
+  if (!(variance > 0)) return model;
+
+  model.var = variance;
+  model.empty = false;
+  model.volAnn = Math.sqrt(variance * 252);
+  model.var95 = 1.645 * Math.sqrt(variance) * equity;
+  model.var99 = 2.326 * Math.sqrt(variance) * equity;
+  held.forEach((sym) => {
+    let covSum = 0;
+    for (const b of held) {
+      const c = pairCov(sym, b);
+      if (!Number.isNaN(c)) covSum += model.w[b] * c;
+    }
+    model.riskShare[sym] = (model.w[sym] * covSum) / variance;
+  });
+  return model;
+}
+
+const refreshRisk = () => loadRisk().then(() => renderRisk()).catch(() => {});
+
+function renderRisk() {
+  const R = state.risk;
+  if (!R) return;
+  if (R.empty) {
+    el("risk-tag").textContent = "no model";
+    ["risk-vol", "risk-var95", "risk-var99", "risk-gross"].forEach((id) => { el(id).textContent = "—"; });
+    el("risk-bars").innerHTML = `<div class="pos-empty">no priced positions</div>`;
+    el("risk-note").textContent = "Needs positions and daily history to build the model.";
+    return;
+  }
+  const cap = RISK_LIMITS.maxRiskShare;
+  el("risk-tag").textContent = `cap ${Math.round(cap * 100)}% var`;
+  el("risk-vol").textContent = `${(R.volAnn * 100).toFixed(1)}%`;
+  el("risk-var95").textContent = fmtMoney(R.var95);
+  el("risk-var99").textContent = fmtMoney(R.var99);
+  el("risk-gross").textContent = `${Math.round(R.gross * 100)}% · ${Math.round((1 - R.gross) * 100)}%`;
+
+  const rows = Object.keys(R.riskShare).sort((a, b) => R.riskShare[b] - R.riskShare[a]);
+  const scale = Math.max(cap, ...rows.map((s) => R.riskShare[s]));
+  el("risk-bars").innerHTML = rows.map((sym) => {
+    const share = R.riskShare[sym];
+    const cls = share > cap ? "is-over" : share > cap * 0.8 ? "is-watch" : "";
+    const title = `${sym}: ${(R.w[sym] * 100).toFixed(1)}% of equity, ${(share * 100).toFixed(0)}% of variance`;
+    return `<div class="rk-row ${cls}" title="${title}">
+      <span class="rk-sym">${sym}</span>
+      <span class="rk-track"><span class="rk-fill" style="width:${Math.max(2, (share / scale) * 100)}%"></span><span class="rk-cap" style="left:${(cap / scale) * 100}%"></span></span>
+      <span class="rk-val">${(share * 100).toFixed(0)}%</span>
+    </div>`;
+  }).join("");
+
+  const over = rows.filter((s) => R.riskShare[s] > cap);
+  el("risk-note").textContent =
+    `${R.days} daily bars · ${shariaVetted().size} vetted for Sharia` +
+    (over.length ? ` · over cap: ${over.join(", ")}` : "") +
+    ` · day-loss limit −${Math.round(RISK_LIMITS.dailyLossLimit * 100)}%`;
+}
+
+/* ---------------- Sharia allowlist ---------------- */
+function shariaVetted() {
+  try { return new Set(JSON.parse(store.get("alpaca.sharia") || "[]")); } catch (_) { return new Set(); }
+}
+function saveSharia(set) { store.set("alpaca.sharia", JSON.stringify([...set])); }
+const isShariaVetted = (sym) => HALAL_FUNDS.has(sym) || shariaVetted().has(sym);
+
+/* ---------------- pre-trade guard ---------------- */
+async function refPrice(sym, plan) {
+  const held = state.risk && state.risk.positions[sym];
+  if (held && held.price) return held.price;
+  if (plan && plan.limit) return plan.limit;
+  try {
+    const snap = (await snapshots([sym]))[sym] || {};
+    return (snap.latestTrade && snap.latestTrade.p) || (snap.dailyBar && snap.dailyBar.c) || (snap.prevDailyBar && snap.prevDailyBar.c) || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function preTradeCheck(plan) {
+  const checks = [];
+  const add = (level, label, detail) => checks.push({ level, label, detail });
+  const R = state.risk;
+  const equity = R ? R.equity : 0;
+  const held = (R && R.positions[plan.symbol]) || { qty: 0, mv: 0 };
+  const isBuy = plan.side === "buy";
+
+  if (isShariaVetted(plan.symbol)) {
+    add("pass", "Sharia", HALAL_FUNDS.has(plan.symbol) ? "screened fund" : "on your vetted list");
+  } else if (isBuy) {
+    add("fail", "Sharia", `${plan.symbol} not vetted — screen it, then "sharia add ${plan.symbol}"`);
+  } else {
+    add("pass", "Sharia", `${plan.symbol} unvetted; reducing exposure is allowed`);
+  }
+
+  if (!isBuy) {
+    const heldQty = Number(held.qty || 0);
+    const sellQty = plan.qty === "all" ? heldQty : Number(plan.qty || 0);
+    if (!heldQty) add("fail", "No shorting", `no long ${plan.symbol} position to sell`);
+    else if (sellQty > heldQty + 1e-9) add("fail", "No shorting", `${fmtQty(sellQty)} sell vs ${fmtQty(heldQty)} held`);
+    else add("pass", "No shorting", `${fmtQty(heldQty)} held`);
+  }
+
+  if (isBuy && equity > 0 && state.lastEquity > 0) {
+    const dayPct = (equity - state.lastEquity) / state.lastEquity;
+    const limit = -RISK_LIMITS.dailyLossLimit;
+    add(dayPct <= limit ? "fail" : "pass", "Daily loss",
+      `${(dayPct * 100).toFixed(2)}% today (limit ${Math.round(limit * 100)}%)`);
+  }
+
+  if (isBuy && equity > 0) {
+    const price = await refPrice(plan.symbol, plan);
+    const notional = plan.notional ? Number(plan.notional) : plan.qty && price ? Number(plan.qty) * price : null;
+    if (notional === null) {
+      add("warn", "Name weight", "no reference price — size check skipped");
+    } else {
+      const weight = (Number(held.mv || 0) + notional) / equity;
+      add(weight > RISK_LIMITS.maxNameWeight + 1e-9 ? "fail" : "pass", "Name weight",
+        `${(weight * 100).toFixed(1)}% of equity (cap ${Math.round(RISK_LIMITS.maxNameWeight * 100)}%)`);
+
+      if (R && !R.empty) {
+        const projGross = R.gross + notional / equity;
+        add(projGross > RISK_LIMITS.maxGross + 1e-9 ? "fail" : "pass", "Gross exposure",
+          `${Math.round(projGross * 100)}% invested (cap ${Math.round(RISK_LIMITS.maxGross * 100)}%)`);
+
+        await ensureReturns(plan.symbol);
+        const share = riskShareOf(plan.symbol, { ...R.w, [plan.symbol]: weight });
+        add(Number.isNaN(share) ? "warn" : share > RISK_LIMITS.maxRiskShare + 1e-9 ? "fail" : "pass", "Risk share",
+          Number.isNaN(share) ? "not enough history to size this" : `${(share * 100).toFixed(0)}% of variance (cap ${Math.round(RISK_LIMITS.maxRiskShare * 100)}%)`);
+      } else {
+        add("warn", "Risk share", "risk model not loaded yet");
+      }
+    }
+  }
+
+  return { ok: !checks.some((c) => c.level === "fail"), checks };
+}
+
 /* ---------------- order desk ---------------- */
 const chatLog = el("chat-log");
 
@@ -981,10 +1292,11 @@ const CHAT_STOPWORDS = new Set([
 const NUMBER_WORDS = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
 
 const CHAT_HELP =
-  "I can trade and read your account. Examples:\n" +
+  "I can trade and read your account. Every order is pre-checked:\n" +
   "• buy 1 AAPL · sell 2 MSFT\n" +
   "• buy $500 of NVDA · sell all NVDA\n" +
   "• buy 1 TSLA limit 340 · sell 1 AMD gtc\n" +
+  "• risk · limits · sharia · sharia add XYZ\n" +
   "• positions · open orders · price SPY\n" +
   "• cancel all · cancel 3f2a9c1e";
 
@@ -1074,7 +1386,7 @@ function describePlan(plan) {
   if (plan.extended) bits.push("extended hours");
   bits.push(state.env === "live" ? "LIVE ACCOUNT" : "paper");
   const note = plan.qty === "all" ? "\nThis closes the whole position at market." : "";
-  return `Ready to send: ${bits.join(" · ")}${note}\nConfirm to place it.`;
+  return `Ready to send: ${bits.join(" · ")}${note}`;
 }
 
 function describeOrderResult(order) {
@@ -1083,38 +1395,66 @@ function describeOrderResult(order) {
   return `${order.side.toUpperCase()} ${size} · ${order.type} · ${fill} · id ${String(order.id).slice(0, 8)}`;
 }
 
-function showPlan(plan) {
+async function showPlan(plan) {
   const bubble = chatBubble("bot plan", describePlan(plan));
+  let checks = [];
+  try {
+    checks = (await preTradeCheck(plan)).checks;
+  } catch (err) {
+    checks = [{ level: "warn", label: "Guard", detail: err.message }];
+  }
+  const blocked = checks.some((c) => c.level === "fail");
+  if (checks.length) {
+    const list = document.createElement("div");
+    list.className = "plan-checks";
+    list.innerHTML = checks.map((c) => `<div class="pc-row pc-${c.level}"><span class="pc-mark">${c.level === "pass" ? "✓" : c.level === "warn" ? "!" : "✕"}</span><span class="pc-label">${c.label}</span><span class="pc-detail">${c.detail}</span></div>`).join("");
+    bubble.appendChild(list);
+  }
+  if (blocked) {
+    const note = document.createElement("div");
+    note.className = "plan-blocked";
+    note.textContent = "Blocked by the risk guard — this plan cannot be sent.";
+    bubble.appendChild(note);
+  }
+
   const row = document.createElement("div");
   row.className = "plan-actions";
-  const send = document.createElement("button");
-  const live = state.env === "live";
-  send.className = live ? "btn btn-danger" : "btn btn-primary";
-  send.textContent = live ? "Send LIVE order" : "Send order";
   const cancel = document.createElement("button");
   cancel.className = "btn";
-  cancel.textContent = "Cancel";
+  cancel.textContent = blocked ? "Dismiss" : "Cancel";
   cancel.addEventListener("click", () => {
     row.remove();
-    chatBubble("bot", "Cancelled — nothing was sent.");
+    chatBubble("bot", blocked ? "Nothing was sent." : "Cancelled — nothing was sent.");
   });
-  send.addEventListener("click", async () => {
-    row.remove();
-    try {
-      const result = await submitOrder(plan);
-      chatBubble("bot ok", result.closed ? `Closed ${result.symbol} position.` : describeOrderResult(result.order));
-      setTimeout(() => { loadAccount(); }, 1200);
-    } catch (err) {
-      if (err instanceof AuthError) { openSetup(err.message); return; }
-      chatBubble("bot err", `Order rejected: ${err.message}`);
-    }
-  });
-  row.append(send, cancel);
+
+  if (blocked) {
+    row.append(cancel);
+  } else {
+    const live = state.env === "live";
+    const send = document.createElement("button");
+    send.className = live ? "btn btn-danger" : "btn btn-primary";
+    send.textContent = live ? "Send LIVE order" : "Send order";
+    send.addEventListener("click", async () => {
+      row.remove();
+      try {
+        const result = await submitOrder(plan);
+        chatBubble("bot ok", result.closed ? `Closed ${result.symbol} position.` : describeOrderResult(result.order));
+        setTimeout(() => { loadAccount(); refreshRisk(); }, 1200);
+      } catch (err) {
+        if (err instanceof AuthError) { openSetup(err.message); return; }
+        chatBubble("bot err", `Order rejected: ${err.message}`);
+      }
+    });
+    row.append(send, cancel);
+  }
   bubble.appendChild(row);
   chatLog.scrollTop = chatLog.scrollHeight;
 }
 
 async function submitOrder(plan) {
+  const { checks } = await preTradeCheck(plan);
+  const fail = checks.find((c) => c.level === "fail");
+  if (fail) throw new Error(`${fail.label}: ${fail.detail}`);
   if (plan.qty === "all") {
     await tradeFetch("DELETE", `/v2/positions/${encodeURIComponent(plan.symbol)}`);
     return { closed: true, symbol: plan.symbol };
@@ -1161,6 +1501,41 @@ async function runPositions() {
   chatBubble("bot", lines.join("\n"));
 }
 
+async function runRisk() {
+  const R = state.risk || (await loadRisk());
+  renderRisk();
+  if (!R || R.empty) return chatBubble("bot", "No priced positions to model yet.");
+  const top = Object.keys(R.riskShare)
+    .sort((a, b) => R.riskShare[b] - R.riskShare[a])
+    .slice(0, 5)
+    .map((s) => `${s} ${(R.riskShare[s] * 100).toFixed(0)}% var / ${(R.w[s] * 100).toFixed(1)}% weight`);
+  chatBubble("bot",
+    `Portfolio vol ${(R.volAnn * 100).toFixed(1)}% ann · 1d VaR95 ${fmtMoney(R.var95)} · invested ${Math.round(R.gross * 100)}%\n` +
+    `Top risk: ${top.join(" · ")}\n` +
+    `Caps: name ${Math.round(RISK_LIMITS.maxNameWeight * 100)}% · variance ${Math.round(RISK_LIMITS.maxRiskShare * 100)}% · ` +
+    `gross ${Math.round(RISK_LIMITS.maxGross * 100)}% · day loss ${Math.round(RISK_LIMITS.dailyLossLimit * 100)}%`);
+}
+
+function runSharia(text) {
+  const m = text.match(/sharia\s+(?:add|vet|remove|drop)\s+\$?([A-Za-z.]{1,6})/i);
+  const set = shariaVetted();
+  if (m) {
+    const sym = m[1].toUpperCase();
+    const removing = /remove|drop/i.test(m[0]);
+    if (removing) set.delete(sym); else set.add(sym);
+    saveSharia(set);
+    renderRisk();
+    return chatBubble("bot ok", `${sym} ${removing ? "removed from" : "added to"} your vetted list.`);
+  }
+  const held = state.risk ? Object.keys(state.risk.positions) : [];
+  const rows = held.map((s) => `${s} ${isShariaVetted(s) ? "✓" : "✗"}`);
+  chatBubble("bot",
+    `Screened funds: ${[...HALAL_FUNDS].join(", ")}\n` +
+    `Vetted list: ${[...set].sort().join(", ") || "empty"}\n` +
+    (rows.length ? `Holdings: ${rows.join(" · ")}\n` : "") +
+    `Vet a name with "sharia add XYZ" only after the business screen and the debt <30% / interest income <5% ratios.`);
+}
+
 async function runQuote(text) {
   const symbol = extractChatSymbol(text) || state.symbol;
   const snap = await apiGet(DATA, `/v2/stocks/${encodeURIComponent(symbol)}/snapshot`, { feed: state.feed });
@@ -1183,6 +1558,8 @@ async function handleChat(text) {
       return showPlan(plan);
     }
     if (/\b(price|quote|last)\b/.test(t)) return await runQuote(text);
+    if (/\b(risk|var|exposure|limits?|guard|checks?)\b/.test(t)) return await runRisk();
+    if (/\b(sharia|halal)\b/.test(t)) return runSharia(text);
     if (/\b(positions?|holdings?|portfolio)\b/.test(t)) return await runPositions();
     if (/\borders?\b/.test(t)) return await runOrders();
     chatBubble("bot", `I didn't catch that.\n${CHAT_HELP}`);
@@ -1223,6 +1600,7 @@ async function boot() {
   resizeCharts();
   await Promise.all([loadBars({ resetView: true }), loadWatchlist(), loadAccount(), loadClock()]);
   restartTimers();
+  refreshRisk();
 }
 
 resizeCharts();
