@@ -143,6 +143,12 @@ body {
 .pos-row .sym { color: #cfd9e8; font-weight: 600; }
 .pos-row .meta { color: var(--muted); font-size: 11px; }
 .pos-empty { color: var(--muted); font-size: 12px; padding-top: 10px; }
+.trade-row { display: flex; align-items: center; gap: 10px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.btn-buy { border-color: rgba(38, 166, 154, 0.45); color: #b7f5d8; }
+.btn-buy:hover { background: rgba(38, 166, 154, 0.14); border-color: rgba(38, 166, 154, 0.7); }
+.trade-msg { font-family: var(--mono); font-size: 11px; color: var(--muted); line-height: 1.4; }
+.trade-msg.ok { color: #7ee0c8; }
+.trade-msg.err { color: #ff9d97; }
 .watchlist { display: flex; flex-direction: column; }
 .wl-row {
   display: grid; grid-template-columns: 56px 1fr 62px 62px; gap: 8px; align-items: center;
@@ -313,6 +319,10 @@ body {
         <div class="acct-item"><span class="stat-label">Unrealized P/L</span><span class="acct-value small" id="acct-upl">—</span></div>
       </div>
       <div class="positions" id="positions"></div>
+      <div class="trade-row">
+        <button id="btn-buy" class="btn btn-buy" title="Place a 1-share market buy for the symbol on the chart">Buy 1 × <span id="buy-symbol">AAPL</span></button>
+        <span id="trade-msg" class="trade-msg"></span>
+      </div>
     </section>
 
     <section class="card">
@@ -855,6 +865,7 @@ function setSymbol(symbol) {
   if (!s) return;
   state.symbol = s;
   el("symbol-input").value = s;
+  el("buy-symbol").textContent = s;
   loadBars({ resetView: true });
   loadWatchlist();
 }
@@ -906,6 +917,45 @@ priceChart.subscribeCrosshairMove((param) => {
   const bar = state.bars.find((b) => b.t === param.time);
   if (bar) renderLegend(bar);
 });
+
+async function placeTestBuy() {
+  if (!authed()) { openSetup("Add your keys first."); return; }
+  const symbol = state.symbol;
+  const isLive = state.env === "live";
+  if (isLive && !window.confirm(`Place a REAL market buy for 1 share of ${symbol} on the live account?`)) return;
+  const msg = el("trade-msg");
+  const btn = el("btn-buy");
+  btn.disabled = true;
+  msg.className = "trade-msg";
+  msg.textContent = "sending…";
+  try {
+    const base = TRADING[state.env] || TRADING.paper;
+    const res = await fetch(`${base}/v2/orders`, {
+      method: "POST",
+      headers: {
+        "APCA-API-KEY-ID": state.key,
+        "APCA-API-SECRET-KEY": state.secret,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ symbol, qty: "1", side: "buy", type: "market", time_in_force: "day" }),
+    });
+    const order = await res.json();
+    if (res.status === 401) throw new AuthError("API keys rejected (401).");
+    if (!res.ok) throw new Error(order.message || `order rejected (${res.status})`);
+    const fill = order.filled_avg_price ? `filled @ ${fmtPrice(order.filled_avg_price)}` : `no fill yet — market is ${order.status}`;
+    msg.className = "trade-msg ok";
+    msg.textContent = `${order.side} ${order.qty} ${order.symbol} · ${order.status} · ${fill}`;
+    setTimeout(() => { loadAccount(); }, 1500);
+  } catch (err) {
+    if (err instanceof AuthError) { openSetup(err.message); return; }
+    msg.className = "trade-msg err";
+    msg.textContent = `order failed: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+el("btn-buy").addEventListener("click", placeTestBuy);
 
 /* ---------------- boot ---------------- */
 async function boot() {
